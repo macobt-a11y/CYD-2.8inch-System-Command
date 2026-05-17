@@ -1,0 +1,245 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <SPI.h>
+#include <TFT_eSPI.h>
+#include <XPT2046_Touchscreen.h>
+#include "time.h"
+
+// --- PINS ---
+#define XPT2046_CS   33
+#define XPT2046_IRQ  36
+#define XPT2046_MOSI 32
+#define XPT2046_MISO 39
+#define XPT2046_CLK  25
+#define BACKLIGHT_PIN 21
+#define RELAY_PIN 17
+
+TFT_eSPI tft = TFT_eSPI();
+SPIClass touchSPI = SPIClass(VSPI);
+XPT2046_Touchscreen ts(XPT2046_CS, XPT2046_IRQ);
+WebServer server(80);
+
+// --- STATE ---
+enum State { CMD_MODE, SELECT_WIFI, ENTER_PASS, T_SET_ON, T_SET_OFF, T_SET_MODE };
+State currentState = CMD_MODE;
+String currentInput = "", chatLog = "", selectedSSID = "";
+uint16_t terminalBG = 0x000F; 
+bool isNumMode = false, isLowercase = false, matrixActive = false, liveClock = false;
+
+// --- TIMER VARS ---
+int onH, onM, offH, offM;
+bool timerDaily = false, timerActive = false;
+int lastTriggerMin = -1;
+unsigned long lastMatrixUpdate = 0, lastClockUpdate = 0;
+int yPos[20];
+
+const char* keyList[] = {"Q","W","E","R","T","Y","U","I","O","P","A","S","D","F","G","H","J","K","L","<","Z","X","C","V","B","N","M",",",".","?"};
+const char* numList[] = {"1","2","3","4","5","6","7","8","9","0","!","@","#","$","%","^","&","*","(",")","+","-","=","/","*","_","'","\"",":",";"};
+
+void drawStatusIcons() {
+  tft.fillRect(195, 3, 42, 22, terminalBG); 
+  uint16_t wColor = (WiFi.status() == WL_CONNECTED) ? TFT_GREEN : TFT_WHITE;
+  tft.drawSmoothArc(225, 12, 8, 6, 225, 315, wColor, terminalBG);
+  tft.fillCircle(225, 12, 2, wColor);
+  if (timerActive) {
+    tft.drawCircle(206, 12, 6, TFT_YELLOW);
+    tft.drawLine(206, 12, 206, 8, TFT_YELLOW);
+    tft.drawLine(206, 12, 210, 12, TFT_YELLOW);
+  }
+}
+
+void drawInterface();
+
+void processCommand(String cmd) {
+  cmd.trim(); if(cmd.length() == 0) return;
+  String upperCmd = cmd; upperCmd.toUpperCase();
+  tft.fillRect(2, 2, 236, 136, terminalBG); tft.setCursor(12, 15);
+  liveClock = false;
+
+  if (upperCmd == "INFO" || upperCmd == "HELP") {
+    tft.setTextColor(TFT_YELLOW); tft.setTextSize(1);
+    tft.println("--- SYSTEM COMMANDS ---");
+    tft.println("WIFI   : Scan & Connect");
+    tft.println("CLOCK  : Real-time Date/Clock");
+    tft.println("TIMER  : Guided Relay Setup");
+    tft.println("THEME #: Change Color (1-5)");
+    tft.println("MATRIX : Hacker Screen");
+    tft.println("IP     : Show Network IP");
+    tft.println("CLS    : Clear Terminal");
+    tft.println("REBOOT : Restart Device");
+    tft.println("DWRITE : [Pin] [HI/LO]");
+  } 
+  else if (upperCmd.startsWith("DWRITE ")) {
+    int firstSpace = cmd.indexOf(' ');
+    int lastSpace = cmd.lastIndexOf(' ');
+    if (firstSpace != -1 && lastSpace != firstSpace) {
+      int pin = cmd.substring(firstSpace + 1, lastSpace).toInt();
+      String val = cmd.substring(lastSpace + 1); val.toUpperCase();
+      pinMode(pin, OUTPUT);
+      if (val == "HI") digitalWrite(pin, HIGH); else if (val == "LO") digitalWrite(pin, LOW);
+      tft.println("PIN " + String(pin) + " SET " + val);
+    }
+  }
+  else if (upperCmd == "TIMER") {
+    tft.println("STEP 1: ON TIME"); tft.println("ENTER (HH:MM):");
+    currentState = T_SET_ON;
+  }
+  else if (upperCmd.startsWith("THEME ")) {
+    int choice = cmd.substring(6).toInt();
+    if (choice == 1) terminalBG = 0x000F;
+    else if (choice == 2) terminalBG = 0x6000;
+    else if (choice == 3) terminalBG = 0x03EF;
+    else if (choice == 4) terminalBG = 0x7BEF;
+    else if (choice == 5) terminalBG = 0x0000;
+    drawInterface();
+  }
+  else if (upperCmd == "WIFI") {
+    tft.println("SCANNING..."); WiFi.disconnect();
+    int n = WiFi.scanNetworks();
+    tft.fillRect(2, 2, 236, 136, terminalBG); tft.setCursor(12, 15);
+    for (int i = 0; i < min(n, 4); ++i) { tft.print(i+1); tft.print(": "); tft.println(WiFi.SSID(i)); tft.setCursor(12, tft.getCursorY()); }
+    currentState = SELECT_WIFI;
+  }
+  else if (upperCmd == "CLOCK") { liveClock = true; tft.fillRect(2, 2, 236, 136, terminalBG); }
+  else if (upperCmd == "MATRIX") { matrixActive = true; tft.fillScreen(TFT_BLACK); for(int i=0; i<20; i++) yPos[i] = random(-320, 0); }
+  else if (upperCmd == "IP") { tft.print("IP: "); tft.println(WiFi.localIP()); }
+  else if (upperCmd == "CLS") { tft.fillRect(2, 2, 236, 136, terminalBG); }
+  else if (upperCmd == "REBOOT") { ESP.restart(); }
+  else {
+    chatLog = "CMD: " + cmd + "<br>" + chatLog;
+    tft.println("> " + cmd);
+  }
+  drawStatusIcons();
+}
+
+void handleInput(String input) {
+  input.trim();
+  tft.fillRect(2, 2, 236, 136, terminalBG); tft.setCursor(12, 15);
+  if (currentState == SELECT_WIFI) {
+    int idx = input.toInt()-1;
+    if(idx >= 0) { selectedSSID = WiFi.SSID(idx); currentState = ENTER_PASS; tft.println("PASS FOR: " + selectedSSID); }
+  } else if (currentState == ENTER_PASS) {
+    WiFi.begin(selectedSSID.c_str(), input.c_str()); currentState = CMD_MODE; tft.println("CONNECTING...");
+  } else if (currentState == T_SET_ON) {
+    onH = input.substring(0,2).toInt(); onM = input.substring(3,5).toInt();
+    tft.println("STEP 2: OFF TIME"); tft.println("ENTER (HH:MM):"); currentState = T_SET_OFF;
+  } else if (currentState == T_SET_OFF) {
+    offH = input.substring(0,2).toInt(); offM = input.substring(3,5).toInt();
+    tft.println("STEP 3: MODE"); tft.println("1: ONCE, 2: DAILY"); currentState = T_SET_MODE;
+  } else if (currentState == T_SET_MODE) {
+    timerDaily = (input == "2"); timerActive = true; currentState = CMD_MODE;
+    tft.println("TIMER ARMED!"); drawStatusIcons();
+  } else { processCommand(input); }
+}
+
+// --- AJAX UPDATING WEB SERVER ---
+void startWebServer() {
+  server.on("/", []() {
+    String s = "<html><head><meta name='viewport' content='width=device-width, initial-scale=1'><style>body{background:#111;color:#0f0;font-family:monospace;text-align:center;} .box{background:#000;padding:15px;height:250px;overflow:auto;border:2px solid #0f0;margin:10px;text-align:left;} input{padding:10px;width:70%;} .btn{padding:10px;background:#0f0;color:#000;border:none;font-weight:bold;cursor:pointer;}</style>";
+    s += "<script>function updateLog(){fetch('/log').then(r=>r.text()).then(t=>{document.getElementById('l').innerHTML=t;});} setInterval(updateLog, 2000);</script></head><body>";
+    s += "<h2>CYD REMOTE</h2><div id='l' class='box'>" + chatLog + "</div>";
+    s += "<form action='/s' method='POST'><input name='m' placeholder='Type command...'><input type='submit' value='EXECUTE' class='btn'></form></body></html>";
+    server.send(200, "text/html", s);
+  });
+  server.on("/log", []() { server.send(200, "text/plain", chatLog); });
+  server.on("/s", HTTP_POST, []() { handleInput(server.arg("m")); server.sendHeader("Location", "/"); server.send(303); });
+  server.begin();
+}
+
+void updateInputDisplay() {
+  tft.fillRect(0, 145, 240, 35, TFT_BLACK); tft.setTextColor(TFT_WHITE);
+  tft.drawString("> " + currentInput + "_", 12, 155, 2);
+}
+
+void drawKeyboard() {
+  tft.fillRect(0, 180, 240, 140, 0x2104);
+  for (int i = 0; i < 30; i++) {
+    int col = i % 10; int row = i / 10;
+    int x = col * 24 + 1; int y = 185 + (row * 30);
+    tft.fillRoundRect(x, y, 22, 26, 3, (String(keyList[i])=="<")?0x8000:0x0000);
+    tft.setTextColor(TFT_WHITE);
+    String out = isNumMode ? String(numList[i]) : String(keyList[i]);
+    if (!isNumMode && isLowercase) out.toLowerCase();
+    tft.drawCentreString(out, x + 11, y + 6, 2);
+  }
+  tft.fillRoundRect(2, 278, 56, 38, 4, isNumMode ? 0x001F : 0x0000); tft.drawCentreString("123", 30, 288, 2);
+  tft.fillRoundRect(62, 278, 56, 38, 4, isLowercase ? 0x001F : 0x0000); tft.drawCentreString("abc", 90, 288, 2);
+  tft.fillRoundRect(122, 278, 56, 38, 4, 0x0000); tft.drawCentreString("SPACE", 150, 292, 1);
+  tft.fillRoundRect(182, 278, 56, 38, 4, 0x03E0); tft.drawCentreString("ENT", 210, 288, 2);
+}
+
+void drawInterface() {
+  tft.fillScreen(TFT_BLACK); tft.drawRect(0, 0, 240, 140, TFT_GREEN);
+  tft.fillRect(2, 2, 236, 136, terminalBG); updateInputDisplay(); drawKeyboard(); drawStatusIcons();
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(BACKLIGHT_PIN, OUTPUT); digitalWrite(BACKLIGHT_PIN, HIGH);
+  pinMode(RELAY_PIN, OUTPUT); digitalWrite(RELAY_PIN, HIGH);
+  tft.init(); tft.setRotation(0);
+  touchSPI.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
+  ts.begin(touchSPI); ts.setRotation(0);
+  WiFi.mode(WIFI_STA);
+  drawInterface();
+}
+
+void loop() {
+  static bool netInit = false;
+  if (WiFi.status() == WL_CONNECTED && !netInit) {
+    startWebServer(); configTime(3600, 3600, "pool.ntp.org");
+    netInit = true; drawStatusIcons();
+  }
+  if (netInit) server.handleClient();
+
+  struct tm ti;
+  if (timerActive && getLocalTime(&ti)) {
+    if (ti.tm_min != lastTriggerMin) {
+      if (ti.tm_hour == onH && ti.tm_min == onM) { digitalWrite(RELAY_PIN, LOW); chatLog = "EVENT: ON<br>" + chatLog; lastTriggerMin = ti.tm_min; }
+      if (ti.tm_hour == offH && ti.tm_min == offM) { digitalWrite(RELAY_PIN, HIGH); chatLog = "EVENT: OFF<br>" + chatLog; lastTriggerMin = ti.tm_min; if (!timerDaily) timerActive = false; drawStatusIcons(); }
+    }
+  }
+
+  if (liveClock && millis() - lastClockUpdate > 1000) {
+    lastClockUpdate = millis();
+    tft.fillRect(2, 22, 236, 115, terminalBG); 
+    tft.setTextColor(TFT_YELLOW); tft.setCursor(12, 45); tft.setTextSize(3);
+    char tS[10], dS[12];
+    if(getLocalTime(&ti)){
+      strftime(tS, 10, "%H:%M:%S", &ti); strftime(dS, 12, "%d/%m/%Y", &ti);
+      tft.println(tS); tft.setCursor(12, 85); tft.setTextSize(2); tft.println(dS);
+    } else { tft.println("SYNCING..."); }
+    tft.setTextSize(1);
+  }
+
+  if (matrixActive) {
+    if (millis() - lastMatrixUpdate > 120) {
+      lastMatrixUpdate = millis();
+      for (int i = 0; i < 20; i++) {
+        int x = i * 12; tft.setTextColor(0x0320, TFT_BLACK); tft.drawChar(random(33, 126), x, yPos[i], 2);
+        yPos[i] += 14; tft.setTextColor(TFT_GREEN, TFT_BLACK); tft.drawChar(random(33, 126), x, yPos[i], 2);
+        if (yPos[i] > 320) { yPos[i] = random(-100, 0); tft.fillRect(x, 0, 12, 320, TFT_BLACK); }
+      }
+    }
+    if (ts.touched()) { matrixActive = false; drawInterface(); delay(200); }
+  } else if (ts.touched()) {
+    TS_Point p = ts.getPoint();
+    int x = map(p.x, 320, 3800, 0, 240); int y = map(p.y, 250, 3850, 0, 320);
+    if (y > 180) {
+      if (y > 275) {
+        if (x < 60) { isNumMode = !isNumMode; isLowercase = false; drawKeyboard(); }
+        else if (x < 120) { isLowercase = !isLowercase; isNumMode = false; drawKeyboard(); }
+        else if (x < 180) { currentInput += " "; }
+        else { handleInput(currentInput); currentInput = ""; }
+      } else {
+        int col = x / 24; int row = (y - 185) / 30; int idx = row * 10 + col;
+        if (idx >= 0 && idx < 30) {
+          String key = isNumMode ? String(numList[idx]) : String(keyList[idx]);
+          if (key == "<") { if (currentInput.length() > 0) currentInput.remove(currentInput.length() - 1); } 
+          else { if (!isNumMode && isLowercase) key.toLowerCase(); currentInput += key; }
+        }
+      }
+      updateInputDisplay(); delay(150);
+    }
+  }
+}
